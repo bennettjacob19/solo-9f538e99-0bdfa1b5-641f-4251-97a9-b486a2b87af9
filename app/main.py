@@ -55,6 +55,15 @@ class SubmitRequest(BaseModel):
     frame_id: str | None = Field(default=None, max_length=128, description="可选帧编号")
 
 
+class DelayRequest(BaseModel):
+    egresses: list[int] = Field(
+        ...,
+        min_length=1,
+        max_length=2,
+        description="下一份数据报延到重试时才读取的出口（接收方）下标，1 或 2 个",
+    )
+
+
 def _require_engine() -> RingEngine:
     if _engine is None:
         raise HTTPException(status_code=409, detail="请先初始化演练")
@@ -81,8 +90,18 @@ def _snapshot(engine: RingEngine, include_trace: bool = True) -> dict[str, Any]:
             "switches": list(SWITCHES),
             "hop_limit": 2,
             "max_frames_per_egress_per_tick": 1,
+            "receive_window_seconds": engine.receive_window,
         }
     return snap
+
+
+def _stop_reason(report: Any) -> str | None:
+    """Why a multi-tick run should pause after this report, if at all."""
+    if report.timeout_blocked:
+        return "timeout_blocked"
+    if report.stalled:
+        return "stalled"
+    return None
 
 
 @app.get("/")
@@ -132,11 +151,16 @@ async def submit(req: SubmitRequest) -> dict[str, Any]:
 
 @app.post("/api/tick")
 async def tick(steps: int = 1) -> dict[str, Any]:
-    """Advance the ring. ``steps`` may be 1..20 (single-step UI uses 1)."""
+    """Advance the ring. ``steps`` may be 1..20 (single-step UI uses 1).
+
+    A tick with link time-outs but zero receipts sets ``timeout_blocked``;
+    the run pauses there and the next call resumes from the existing queues.
+    """
     if not (1 <= steps <= 20):
         raise HTTPException(status_code=400, detail="steps 必须在 1..20")
     engine = _require_engine()
     reports = []
+    stop_reason: str | None = None
     async with _engine_lock:
         for _ in range(steps):
             with engine.lock:
@@ -144,10 +168,37 @@ async def tick(steps: int = 1) -> dict[str, Any]:
                     break
                 report = engine.tick()
             reports.append(report.to_dict())
-            if report.stalled:
+            stop_reason = _stop_reason(report)
+            if stop_reason is not None:
                 break
         snap = _snapshot(engine)
-    return {"reports": reports, "state": snap}
+    return {"reports": reports, "state": snap, "stop_reason": stop_reason}
+
+
+@app.post("/api/fault/delay")
+async def set_delay(req: DelayRequest) -> dict[str, Any]:
+    """Arm one or two receiver egresses whose next datagram is read only on
+    the retry (delayed-read fault injection)."""
+    engine = _require_engine()
+    async with _engine_lock:
+        with engine.lock:
+            try:
+                armed = engine.set_delay_egresses(req.egresses)
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        snap = _snapshot(engine)
+    return {"delay_egresses": armed, "state": snap}
+
+
+@app.post("/api/fault/clear")
+async def clear_delay() -> dict[str, Any]:
+    """Disarm every delayed-read fault."""
+    engine = _require_engine()
+    async with _engine_lock:
+        with engine.lock:
+            engine.clear_delay_egresses()
+        snap = _snapshot(engine)
+    return {"delay_egresses": [], "state": snap}
 
 
 @app.post("/api/run-sample")
@@ -169,12 +220,14 @@ async def run_sample(
         _engine = new_engine
         with _engine.lock:
             reports = []
+            stop_reason: str | None = None
             for _ in range(max_ticks):
                 if not _engine.has_work():
                     break
                 report = _engine.tick()
                 reports.append(report.to_dict())
-                if report.stalled:
+                stop_reason = _stop_reason(report)
+                if stop_reason is not None:
                     break
         snap = _snapshot(_engine)
     within = snap["done"] and len(reports) <= 8
@@ -184,4 +237,5 @@ async def run_sample(
         "delivered": snap["delivered_count"],
         "ticks_used": len(reports),
         "within_8_ticks": within,
+        "stop_reason": stop_reason,
     }

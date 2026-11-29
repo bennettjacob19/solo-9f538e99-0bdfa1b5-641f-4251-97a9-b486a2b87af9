@@ -105,6 +105,19 @@
   .legend { display: flex; gap: 14px; color: var(--muted); font-size: 11.5px; margin-top: 6px; flex-wrap: wrap; }
   .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 4px; }
   code { color: #b9d7ea; }
+  .faultbox {
+    border: 1px solid #8a6325; background: #2a2417; border-radius: 8px;
+    padding: 10px 12px; margin-top: 10px;
+  }
+  .faultbox label { color: var(--text); display: inline-flex; align-items: center; gap: 4px; }
+  .faultbox input[type=checkbox] { width: auto; }
+  .io-ok { color: var(--accent); }
+  .io-timeout { color: var(--bad); }
+  .io-skipped { color: var(--warn); }
+  .io-stale { color: var(--warn); }
+  .msg-info { color: var(--accent2); }
+  .msg-warn { color: var(--warn); }
+  .msg-bad { color: var(--bad); }
 </style>
 </head>
 <body>
@@ -141,7 +154,23 @@
     <div id="err" class="err"></div>
     <div class="hint">
       规则：每个出口每拍最多发一帧，一帧每拍最多走一跳，下一跳实收后才前进；已占与已预留的队列位都计入上限；
-      有帧待送时每拍必有帧前进。每个源端在环内最多 1 帧，且仅在本口队列为空时接纳。</div>
+      有帧待送时每拍必有帧前进。每个源端在环内最多 1 帧，且仅在本口队列为空时接纳。<br>
+      本地 UDP：从本拍首包发出起共用 <b id="winHint">200</b> 毫秒收包窗口，能发的出口立即发、不等其他出口超时；
+      超时帧留在原队列下一拍重试，迟到的旧包按 attempt 标识丢弃，不算重试实收也不提前结束等包。</div>
+    <div class="faultbox">
+      <div class="row">
+        <b style="color:var(--warn)">故障注入：延迟读取（下一份数据报延到重试时才读取，可选 1–2 个出口）</b>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label><input type="checkbox" class="delayChk" value="0"> sw-a 出口（接收口）</label>
+        <label><input type="checkbox" class="delayChk" value="1"> sw-b 出口（接收口）</label>
+        <label><input type="checkbox" class="delayChk" value="2"> sw-c 出口（接收口）</label>
+        <button id="btnFaultApply">应用延迟读取</button>
+        <button id="btnFaultClear">清除故障</button>
+        <span class="kv" id="faultState">未设置</span>
+      </div>
+      <div class="hint">勾选后，发往该出口的下一份数据报在本拍不被读取（发送方超时），重试时旧包被识别为迟到包丢弃、新包实收；勾选会保持到旧包被排掉或手动清除。</div>
+    </div>
   </section>
 
   <div class="grid">
@@ -190,14 +219,28 @@
     </section>
 
     <section class="panel">
-      <h2>本拍事件（实收轨迹）</h2>
+      <h2>本拍事件（实收轨迹与超时）</h2>
       <div class="scroll">
         <table>
           <thead><tr><th>拍</th><th>动作</th><th>帧</th><th>源</th><th>从 → 到</th><th>跳</th><th>正文</th></tr></thead>
           <tbody id="tickEvents"></tbody>
         </table>
       </div>
-      <div class="hint">只显示最近一拍；下方「逐帧全轨迹」保留全部历史。</div>
+      <div class="hint">只显示最近一拍；超时帧不产生轨迹事件（帧未移动），其超时结果见下方 UDP 收发面板。逐帧全轨迹仅记实收跳、每跳一次。</div>
+    </section>
+
+    <section class="panel">
+      <div class="flexbetween">
+        <h2>各出口 UDP 收发（发包 / 实收时间 / 超时）</h2>
+        <span class="kv" id="windowHint2"></span>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>拍</th><th>出口 → 接收口</th><th>帧/跳</th><th>发包时间</th><th>实收时间</th><th>结果</th><th>迟到旧包</th></tr></thead>
+          <tbody id="ioBody"></tbody>
+        </table>
+      </div>
+      <div class="hint">每出口保留最近若干拍；时间为浏览器同区显示的毫秒时间戳。「未发送」表示依赖的交付本拍超时，该帧留在原队列等下一拍。</div>
     </section>
   </div>
 
@@ -249,11 +292,50 @@ async function api(path, opts) {
   return data;
 }
 
-function clearErr() { $("err").textContent = ""; }
-function showErr(e) { $("err").textContent = String(e.message || e); }
+function clearErr() { const el = $("err"); el.textContent = ""; el.className = "err"; }
+function showErr(e) { const el = $("err"); el.textContent = String(e.message || e); el.className = "err msg-bad"; }
+function showInfo(msg, level) {
+  const el = $("err");
+  el.textContent = msg;
+  el.className = "err " + (level === "warn" ? "msg-warn" : "msg-info");
+}
 
 function kindLabel(k) {
   return {admit: "接纳入队", hop: "第一跳实收", deliver: "第二跳交付"}[k] || k;
+}
+
+function fmtTs(ts) {
+  if (ts === null || ts === undefined) return "—";
+  const d = new Date(ts * 1000);
+  const p = (n, l = 3) => String(n).padStart(l, "0");
+  return `${p(d.getHours(), 2)}:${p(d.getMinutes(), 2)}:${p(d.getSeconds(), 2)}.${p(d.getMilliseconds())}`;
+}
+
+function ioResult(r) {
+  if (!r.attempted) return `<span class="io-skipped">未发送（依赖超时，留队重试）</span>`;
+  if (r.timed_out) return `<span class="io-timeout">超时（帧留原队列重试）</span>`;
+  return `<span class="io-ok">实收</span>`;
+}
+
+function renderIoRows(state) {
+  const names = state.switch_order;
+  const rows = [];
+  names.forEach((name, egress) => {
+    const log = (state.link_log || {})[name] || [];
+    log.slice(0, 6).forEach(r => {
+      rows.push(`
+        <tr>
+          <td>${r.tick}</td>
+          <td>${esc(r.egress_name)} → ${esc(r.target_name)}</td>
+          <td><code>${esc(r.frame_id)}</code> · h${r.hop}</td>
+          <td>${r.attempted ? fmtTs(r.tx_ts) : "—"}</td>
+          <td>${(!r.timed_out && r.rx_ts) ? fmtTs(r.rx_ts) : "—"}</td>
+          <td>${ioResult(r)}</td>
+          <td>${r.stale_drained ? `<span class="io-stale">${r.stale_drained} 个已丢弃</span>` : "0"}</td>
+        </tr>`);
+    });
+  });
+  return rows.join("") || `<tr><td colspan="7" class="kv">暂无 UDP 收发记录</td></tr>`;
 }
 
 function renderEventRows(events) {
@@ -336,6 +418,22 @@ function render(state) {
     `<span class="qframe">${esc(f.id)} <small>${esc(f.source_name)}</small></span>`
   ).join("") || `<span class="kv">尚未交付</span>`;
 
+  $("ioBody").innerHTML = renderIoRows(state);
+  const winMs = Math.round((state.receive_window_seconds ?? 0.2) * 1000);
+  $("winHint").textContent = winMs;
+  $("windowHint2").textContent = last && last.window_seconds
+    ? `上拍收包窗口耗时 ${last.window_seconds.toFixed(3)} 秒（共用 ${winMs} ms）`
+    : `共用收包窗口 ${winMs} ms`;
+
+  const armed = state.delay_egresses || [];
+  $("faultState").textContent = armed.length
+    ? "已启用延迟读取：" + armed.map(i => SRC[i]).join("、")
+    : "未设置";
+  $("faultState").className = "kv " + (armed.length ? "msg-warn" : "");
+  document.querySelectorAll(".delayChk").forEach(chk => {
+    chk.checked = armed.includes(parseInt(chk.value, 10));
+  });
+
   $("btnStep").disabled = done && state.submitted_count > 0;
   $("btnDrain").disabled = done;
 }
@@ -375,6 +473,12 @@ $("btnSample").onclick = async () => {
     });
     render(out.state);
     const st = $("statusPill");
+    if (out.stop_reason === "timeout_blocked") {
+      st.className = "pill bad";
+      st.textContent = `超时停在第 ${out.ticks_used} 拍（${out.delivered}/9），再点连续推进重试`;
+      showInfo("样例运行中出现整拍零实收的超时，已停拍；可从现有队列继续。", "warn");
+      return;
+    }
     st.className = "pill " + (out.within_8_ticks ? "ok" : "bad");
     st.textContent = out.within_8_ticks
       ? `样例 ${out.ticks_used} 拍收齐 9/9`
@@ -386,12 +490,22 @@ $("btnDrain").onclick = async () => {
   clearErr();
   try {
     let guard = 0;
+    let stopInfo = null;
     while (guard++ < 30) {
       const out = await api("/api/tick?steps=20", {method: "POST"});
       render(out.state);
       if (out.state.done) break;
-      if (out.reports.some(r => r.stalled)) break;
+      if (out.stop_reason === "timeout_blocked") {
+        stopInfo = "本拍有出口超时且整拍没有实收，连续推进停在第 " + out.state.tick +
+          " 拍；超时帧仍在原队列，再点一次即从现有队列接着发。";
+        break;
+      }
+      if (out.stop_reason === "stalled" || out.reports.some(r => r.stalled)) {
+        stopInfo = "本拍没有任何帧前进，请检查状态。";
+        break;
+      }
     }
+    if (stopInfo) showInfo(stopInfo, "warn");
   } catch (e) { showErr(e); }
 };
 
@@ -417,7 +531,41 @@ $("btnStep").onclick = async () => {
   try {
     const out = await api("/api/tick?steps=1", {method: "POST"});
     render(out.state);
-    if (out.reports[0] && out.reports[0].stalled) showErr(new Error("本拍没有任何帧前进，请检查状态"));
+    const r = out.reports[0];
+    if (!r) return;
+    if (r.timeout_blocked) {
+      showInfo(`第 ${r.tick} 拍有出口超时且整拍没有实收：超时帧留在原队列，再点单步即从现有队列重试。`, "warn");
+    } else if (r.stalled) {
+      showErr(new Error("本拍没有任何帧前进，请检查状态"));
+    } else if (r.timeouts.length) {
+      showInfo(`第 ${r.tick} 拍部分出口超时（${r.timeouts.join("、")} 留队重试），同拍其余实收跳已入轨迹与交付清单。`, "info");
+    }
+  } catch (e) { showErr(e); }
+};
+
+$("btnFaultApply").onclick = async () => {
+  clearErr();
+  const egresses = Array.from(document.querySelectorAll(".delayChk:checked"))
+    .map(chk => parseInt(chk.value, 10));
+  if (egresses.length < 1 || egresses.length > 2) {
+    return showErr(new Error("请勾选 1 或 2 个出口"));
+  }
+  try {
+    const out = await api("/api/fault/delay", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({egresses}),
+    });
+    render(out.state);
+    showInfo("已对 " + out.delay_egresses.map(i => SRC[i]).join("、") + " 设置延迟读取：下一份数据报延到重试时才读取。", "warn");
+  } catch (e) { showErr(e); }
+};
+
+$("btnFaultClear").onclick = async () => {
+  clearErr();
+  try {
+    const out = await api("/api/fault/clear", {method: "POST"});
+    render(out.state);
+    showInfo("已清除全部延迟读取故障。", "info");
   } catch (e) { showErr(e); }
 };
 

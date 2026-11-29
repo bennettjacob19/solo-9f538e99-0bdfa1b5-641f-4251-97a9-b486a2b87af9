@@ -1,5 +1,7 @@
 import itertools
 import random
+import time
+from collections import Counter
 
 import pytest
 
@@ -258,3 +260,269 @@ def test_snapshot_shape():
     assert snap["last_report"]["tick"] == 1
     assert snap["last_report"]["reserved"] == [1, 1, 1]
     assert len(snap["history"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Shared receive window, link time-outs, delayed reads and late-packet retry
+# ---------------------------------------------------------------------------
+
+
+def _head(engine: RingEngine, egress: int) -> Frame:
+    return engine.queues[egress][0]
+
+
+def _find_link(report, frame_id):
+    return next(r for r in report.io_links if r.frame_id == frame_id)
+
+
+def test_timeout_keeps_frame_in_original_queue_and_trace_records_received_hop():
+    """Tick 2 of the sample: one egress times out, the other two deliver.
+
+    The single step must not raise, the two received deliveries must commit
+    and be traced in the same tick, and the timed-out frame must stay put.
+    Ring layout on tick 2: sw-a holds C1 (sends to sw-b), sw-b holds A1
+    (sends to sw-c), sw-c holds B1 (sends to sw-a).
+    """
+    engine = build_sample_engine(udp=True, receive_window=0.15)
+    try:
+        engine.tick()  # tick 1: three first hops, all received
+        assert [len(q) for q in engine.queues] == [1, 1, 1]
+
+        # Delay receiver sw-b: the datagram leaving sw-a (frame C1) times out.
+        engine.set_delay_egresses([1])
+        report = engine.tick()  # tick 2
+
+        # the other two deliveries still happened in this tick
+        delivered_ids = {e.frame_id for e in report.events if e.kind == "deliver"}
+        assert delivered_ids == {"A1", "B1"}
+        assert sorted(engine.delivered_ids) == ["A1", "B1"]
+
+        # the timed-out frame is still the head of its original queue, hop 1
+        assert _head(engine, 0).id == "C1"
+        assert _head(engine, 0).hops == 1
+        link = _find_link(report, "C1")
+        assert link.timed_out is True
+        assert link.attempted is True
+        assert link.rx_ts is None
+
+        # trace only contains real receipts; no event for the timed-out hop
+        trace_ids = [e["frame_id"] for e in engine.frame_trace() if e["kind"] == "deliver"]
+        assert trace_ids == ["A1", "B1"]
+
+        # the run is not dead: it can continue from the existing queues
+        engine.clear_delay_egresses()
+        while engine.has_work():
+            r = engine.tick()
+            assert not r.stalled
+        assert len(engine.delivered) == 9
+        assert engine.order_violations() == []
+        # C1 was delivered exactly once despite the earlier time-out
+        c_deliveries = [
+            e for e in engine.frame_trace()
+            if e["kind"] == "deliver" and e["frame_id"] == "C1"
+        ]
+        assert len(c_deliveries) == 1
+    finally:
+        engine.close()
+
+
+def test_two_timeouts_one_receipt_in_same_tick_commits_only_receipt():
+    """Two delayed receivers: two links time out, the third still delivers.
+
+    This is the reported bug shape (a frame is delivered in the tick while
+    another egress times out): the step must not raise, the receipt must be
+    committed and traced in this same tick, and only the timed-out frames
+    stay put.  Delaying receivers sw-b and sw-c blocks the links leaving
+    sw-a and sw-b (frames C1 and A1).
+    """
+    engine = build_sample_engine(udp=True, receive_window=0.12)
+    try:
+        engine.tick()
+        engine.set_delay_egresses([1, 2])  # receivers of sw-a and sw-b
+        report = engine.tick()
+        assert report.progressed is True
+        assert report.timeout_blocked is False
+        assert report.stalled is False
+        assert set(report.timeouts) == {"A1", "C1"}
+        # only the healthy link (receiver sw-a) delivered, in this same tick
+        delivered_ids = {e.frame_id for e in report.events if e.kind == "deliver"}
+        assert delivered_ids == {"B1"}
+        assert sorted(engine.delivered_ids) == ["B1"]
+        # timed-out frames are unchanged at the heads of their original queues
+        assert _head(engine, 0).id == "C1" and _head(engine, 0).hops == 1
+        assert _head(engine, 1).id == "A1" and _head(engine, 1).hops == 1
+
+        # retry: clear faults, the late old datagrams must be rejected and
+        # fresh ones accepted
+        engine.clear_delay_egresses()
+        retry = engine.tick()
+        assert retry.progressed is True
+        assert len(engine.delivered) == 3
+        # stale datagrams from the failed tick were drained, never matched
+        stale_total = sum(r.stale_drained for r in retry.io_links)
+        assert stale_total >= 2
+        for r in retry.io_links:
+            if not r.timed_out:
+                assert r.attempt == f"{retry.tick}:{r.egress}"
+    finally:
+        engine.close()
+
+
+def test_zero_receipt_tick_is_timeout_blocked_not_error():
+    """Every receiver delayed: the whole tick has time-outs and no receipt.
+
+    Single step returns a ``timeout_blocked`` report instead of raising, and
+    the next tick resumes from the unchanged queues.
+    """
+    engine = build_sample_engine(udp=True, receive_window=0.12)
+    try:
+        engine.tick()
+        # all three receivers skip their reads -> zero receipts this tick
+        engine.set_delay_egresses([0, 1])
+        # the third fault is armed directly because the public API limits the
+        # web selector to two egresses; internally a fully blocked tick is
+        # still well defined.
+        engine.delay_egresses.add(2)
+        report = engine.tick()
+        assert report.progressed is False
+        assert report.timeout_blocked is True
+        assert report.stalled is False
+        assert set(report.timeouts) == {"A1", "B1", "C1"}
+        # nothing moved: queues identical to after tick 1
+        assert [len(q) for q in engine.queues] == [1, 1, 1]
+        assert [f.id for q in engine.queues for f in q] == ["C1", "A1", "B1"]
+        for link in report.io_links:
+            assert link.timed_out is True
+            assert link.rx_ts is None
+
+        # retry from the existing queues: late packets drained as stale,
+        # fresh datagrams accepted and all three frames delivered once
+        engine.clear_delay_egresses()
+        retry = engine.tick()
+        assert retry.progressed is True
+        assert not retry.timeout_blocked
+        assert len(engine.delivered) == 3
+        assert sum(r.stale_drained for r in retry.io_links) >= 3
+    finally:
+        engine.close()
+
+
+def test_late_packet_never_counts_as_retry_receipt():
+    """A delayed datagram sits in the receiver buffer; on retry it is stale.
+
+    The attempt token on the fresh datagram differs, so the late packet is
+    counted as stale and the frame is committed exactly once on the retry.
+    Receiver sw-c blocks the link leaving sw-b, which carries frame A1.
+    """
+    engine = build_sample_engine(udp=True, receive_window=0.12)
+    try:
+        engine.tick()
+        engine.set_delay_egresses([2])  # sw-c receives sw-b's hop (frame A1)
+        failed = engine.tick()
+        a1_failed = _find_link(failed, "A1")
+        assert a1_failed.timed_out is True
+        # fault remains armed because the delayed datagram was never read
+        assert 2 in engine.delay_egresses
+
+        engine.clear_delay_egresses()
+        retry = engine.tick()
+        a1_retry = _find_link(retry, "A1")
+        assert a1_retry.timed_out is False
+        assert a1_retry.attempt == f"{retry.tick}:1"
+        # the previous attempt's datagram was drained as a late packet
+        assert a1_retry.stale_drained >= 1
+        # A1 delivered once, in the retry tick
+        a1_events = [
+            e for e in engine.frame_trace()
+            if e["frame_id"] == "A1" and e["kind"] == "deliver"
+        ]
+        assert len(a1_events) == 1
+        assert a1_events[0]["tick"] == retry.tick
+    finally:
+        engine.close()
+
+
+def test_shared_window_runs_about_one_window_not_serial_timeouts():
+    """Two time-outs in one tick must cost ~one window, not two windows."""
+    engine = build_sample_engine(udp=True, receive_window=0.15)
+    try:
+        engine.tick()
+        engine.set_delay_egresses([1, 2])  # two receivers delayed
+        start = time.monotonic()
+        report = engine.tick()
+        elapsed = time.monotonic() - start
+        # one healthy link still delivers, so the run is not fully blocked,
+        # but two links did time out inside the single shared window
+        assert {"A1", "C1"} <= set(report.timeouts)
+        # two serial 200ms-style time-outs would take ~0.30s; the shared
+        # window must keep it close to a single window (with slack for CI).
+        assert elapsed < 0.27, elapsed
+        assert report.window_seconds <= elapsed + 0.05
+    finally:
+        engine.close()
+
+
+def test_received_hop_updates_queue_and_trace_once_in_same_tick():
+    """Every received hop mutates the queue/delivery list and adds one event."""
+    engine = build_sample_engine(udp=True, receive_window=0.15)
+    try:
+        engine.tick()
+        engine.set_delay_egresses([1])  # only sw-a's delivery (C1) times out
+        report = engine.tick()
+        hops = [e for e in report.events if e.kind == "deliver"]
+        assert len(hops) == 2
+        # each delivered frame left its source queue in this same tick
+        assert all(
+            f.id not in {x.id for q in engine.queues for x in q}
+            for f in engine.delivered
+        )
+        # no duplicate trace entries for any frame
+        counts = Counter(
+            (e["frame_id"], e["kind"]) for e in engine.frame_trace()
+        )
+        assert all(v == 1 for v in counts.values())
+    finally:
+        engine.close()
+
+
+def test_delay_fault_validation():
+    engine = RingEngine([2, 2, 2], udp=False)
+    with pytest.raises(ValidationError):
+        engine.set_delay_egresses([0, 1, 2])
+    with pytest.raises(ValidationError):
+        engine.set_delay_egresses([7])
+    assert engine.set_delay_egresses([2, 0]) == [0, 2]
+    engine.clear_delay_egresses()
+    assert engine.delay_egresses == set()
+
+
+def test_full_drain_after_intermittent_timeouts():
+    """Random delayed receivers never break delivery, order or capacity."""
+    engine = RingEngine([2, 3, 2], udp=True, receive_window=0.08)
+    rnd = random.Random(42)
+    submitted = 0
+    for s in range(N_SWITCHES):
+        for k in range(4):
+            engine.submit(s, f"flap-{s}-{k}")
+            submitted += 1
+    try:
+        guard = 0
+        while engine.has_work() and guard < 200:
+            guard += 1
+            if rnd.random() < 0.4:
+                engine.set_delay_egresses([rnd.randrange(N_SWITCHES)])
+            else:
+                engine.clear_delay_egresses()
+            report = engine.tick()
+            assert all(len(q) <= cap for q, cap in zip(engine.queues, engine.caps))
+            assert not report.stalled
+            # one emission per egress per tick even with time-outs
+            per_egress = Counter(r.egress for r in report.io_links if r.attempted)
+            assert all(n <= 1 for n in per_egress.values())
+        assert not engine.has_work()
+        assert len(engine.delivered) == submitted
+        assert engine.order_violations() == []
+        assert len(set(engine.delivered_ids)) == submitted
+    finally:
+        engine.clear_delay_egresses()
+        engine.close()
